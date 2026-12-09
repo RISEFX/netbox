@@ -36,7 +36,7 @@ from netbox.choices import (
 from tenancy.models import Tenant
 from users.models import ObjectPermission, Owner, User
 from utilities.exceptions import PermissionsViolation
-from utilities.testing import ViewTestCases, create_tags, create_test_device, post_data
+from utilities.testing import TestCase, ViewTestCases, create_tags, create_test_device, post_data
 from wireless.models import WirelessLAN
 
 
@@ -5336,6 +5336,97 @@ class CableBundleTestCase(ViewTestCases.PrimaryObjectViewTestCase):
 
 # TODO: Change base class to PrimaryObjectViewTestCase
 # Blocked by lack of common creation view for cables (termination A must be initialized)
+class CableTerminationOrderViewTestCase(TestCase):
+    """
+    Cable terminations submitted via the web UI must retain the order in which they were selected, since
+    a profiled Cable assigns each termination's connector by its position (#23621).
+    """
+    user_permissions = (
+        'dcim.add_cable', 'dcim.change_cable', 'dcim.view_cable', 'dcim.view_device', 'dcim.view_interface',
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        manufacturer = Manufacturer.objects.create(name='Manufacturer 1', slug='manufacturer-1')
+        device_type = DeviceType.objects.create(model='Device Type 1', manufacturer=manufacturer)
+        role = DeviceRole.objects.create(name='Device Role 1', slug='device-role-1')
+
+        switch = Device.objects.create(name='SW01', site=site, device_type=device_type, role=role)
+        cls.uplink = Interface.objects.create(
+            device=switch, name='et-0/0/1', type=InterfaceTypeChoices.TYPE_100GE_QSFP28
+        )
+        cls.hosts = {}
+        for name in ('PMX-A', 'PMX-B', 'PMX-C', 'DC01'):
+            device = Device.objects.create(name=name, site=site, device_type=device_type, role=role)
+            cls.hosts[name] = Interface.objects.create(
+                device=device, name='eth0', type=InterfaceTypeChoices.TYPE_1GE_FIXED
+            )
+
+    def _form_data(self, b_names):
+        return {
+            'a_terminations_type': 'dcim.interface',
+            'b_terminations_type': 'dcim.interface',
+            'a_terminations': [self.uplink.pk],
+            'b_terminations': [self.hosts[name].pk for name in b_names],
+            'profile': CableProfileChoices.BREAKOUT_1C4P_4C1P,
+            'status': LinkStatusChoices.STATUS_CONNECTED,
+        }
+
+    def _b_connectors(self, cable):
+        return {
+            ct.termination.device.name: ct.connector
+            for ct in CableTermination.objects.filter(cable=cable, cable_end=CableEndChoices.SIDE_B)
+        }
+
+    def test_create_cable_preserves_termination_order(self):
+        b_names = ['PMX-C', 'DC01', 'PMX-A']
+        url = reverse('dcim:cable_add') + '?a_terminations_type=dcim.interface&b_terminations_type=dcim.interface'
+
+        response = self.client.post(url, self._form_data(b_names))
+        self.assertHttpStatus(response, 302)
+
+        cable = Cable.objects.get()
+        self.assertEqual(self._b_connectors(cable), {'PMX-C': 1, 'DC01': 2, 'PMX-A': 3})
+
+    def test_edit_cable_appends_termination(self):
+        cable = Cable(
+            a_terminations=[self.uplink],
+            b_terminations=[self.hosts['PMX-A'], self.hosts['PMX-B'], self.hosts['PMX-C']],
+            profile=CableProfileChoices.BREAKOUT_1C4P_4C1P,
+        )
+        cable.save()
+        url = reverse('dcim:cable_edit', kwargs={'pk': cable.pk})
+
+        response = self.client.post(url, self._form_data(['PMX-A', 'PMX-B', 'PMX-C', 'DC01']))
+        self.assertHttpStatus(response, 302)
+
+        self.assertEqual(self._b_connectors(cable), {'PMX-A': 1, 'PMX-B': 2, 'PMX-C': 3, 'DC01': 4})
+
+    def test_edit_form_renders_terminations_in_connector_order(self):
+        b_names = ['PMX-C', 'DC01', 'PMX-A']
+        cable = Cable(
+            a_terminations=[self.uplink],
+            b_terminations=[self.hosts[name] for name in b_names],
+            profile=CableProfileChoices.BREAKOUT_1C4P_4C1P,
+        )
+        cable.save()
+
+        response = self.client.get(reverse('dcim:cable_edit', kwargs={'pk': cable.pk}))
+        self.assertHttpStatus(response, 200)
+
+        # The selected options (which seed the widget's items) must appear in connector order
+        content = response.content.decode()
+        select = content[content.index('name="b_terminations"'):]
+        select = select[:select.index('</select>')]
+        positions = [select.index(f'value="{self.hosts[name].pk}"') for name in b_names]
+        self.assertEqual(positions, sorted(positions))
+
+        # Re-submitting the form unchanged must not rewire the cable
+        self.client.post(reverse('dcim:cable_edit', kwargs={'pk': cable.pk}), self._form_data(b_names))
+        self.assertEqual(self._b_connectors(cable), {'PMX-C': 1, 'DC01': 2, 'PMX-A': 3})
+
+
 class CableTestCase(
     ViewTestCases.GetObjectViewTestCase,
     ViewTestCases.GetObjectChangelogViewTestCase,

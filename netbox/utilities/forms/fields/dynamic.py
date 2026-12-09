@@ -1,6 +1,8 @@
 import django_filters
 from django import forms
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.db.models import Case, Value, When
 from django.forms import BoundField
 
 from utilities.forms import widgets
@@ -220,9 +222,51 @@ class DynamicModelChoiceField(DynamicModelChoiceMixin, forms.ModelChoiceField):
 class DynamicModelMultipleChoiceField(DynamicModelChoiceMixin, forms.ModelMultipleChoiceField):
     """
     A multiple-choice version of `DynamicModelChoiceField`.
+
+    Attributes:
+        preserve_order: If True, the selected objects are rendered and returned in the order in which they were
+            selected (or in the order of the field's initial value), rather than in the model's default ordering.
     """
     filter = django_filters.ModelMultipleChoiceFilter
     widget = widgets.APISelectMultiple
+
+    def __init__(self, queryset, *, preserve_order=False, **kwargs):
+        self.preserve_order = preserve_order
+        super().__init__(queryset, **kwargs)
+
+    def _order_by_values(self, queryset, values):
+        """
+        Return the given QuerySet ordered to match the sequence of the given values (PKs or `to_field_name` values).
+        Objects not represented in `values` are placed last.
+        """
+        key = self.to_field_name or 'pk'
+        model_field = self.queryset.model._meta.pk if key == 'pk' else self.queryset.model._meta.get_field(key)
+        whens = []
+        seen = set()
+        for value in values:
+            try:
+                value = model_field.to_python(value)
+            except ValidationError:
+                # Ignore any value which can't be expressed in the field's type (e.g. the null option)
+                continue
+            if value is None or value in seen:
+                continue
+            seen.add(value)
+            whens.append(When(**{key: value}, then=Value(len(whens))))
+        if not whens:
+            return queryset
+        return queryset.order_by(Case(*whens, default=Value(len(whens))))
+
+    def get_bound_field(self, form, field_name):
+        bound_field = super().get_bound_field(form, field_name)
+
+        # Render the selected options in the order in which they were selected
+        if self.preserve_order and (data := bound_field.value()):
+            if type(data) is not list:
+                data = [data]
+            self.queryset = self._order_by_values(self.queryset, data)
+
+        return bound_field
 
     def clean(self, value):
         value = value or []
@@ -233,4 +277,10 @@ class DynamicModelMultipleChoiceField(DynamicModelChoiceMixin, forms.ModelMultip
             value = [v for v in value if v != settings.FILTERS_NULL_CHOICE_VALUE]
             return [None, *super().clean(value)]
 
-        return super().clean(value)
+        queryset = super().clean(value)
+
+        # ModelMultipleChoiceField returns objects in the model's default ordering; restore the submitted order
+        if self.preserve_order and value:
+            queryset = self._order_by_values(queryset, value)
+
+        return queryset
