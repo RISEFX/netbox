@@ -2,6 +2,7 @@ import django_filters
 from django import forms
 from django.conf import settings
 from django.forms import BoundField
+from django.forms.models import ModelChoiceIterator
 
 from utilities.forms import widgets
 from utilities.views import get_action_url
@@ -164,6 +165,9 @@ class DynamicModelChoiceMixin:
             # When the field is multiple choice pass the data as a list if it's not already
             if isinstance(bound_field.field, DynamicModelMultipleChoiceField) and type(data) is not list:
                 data = [data]
+            # Record the selection of an ordered field, which renders its options in this order
+            if getattr(self, 'ordered', False):
+                self.selected_values = data
 
             field_name = getattr(self, 'to_field_name') or 'pk'
             filter = self.filter(field_name=field_name)
@@ -217,12 +221,37 @@ class DynamicModelChoiceField(DynamicModelChoiceMixin, forms.ModelChoiceField):
         return super().clean(value)
 
 
+class OrderedModelChoiceIterator(ModelChoiceIterator):
+    """
+    Yield the choices of an ordered `DynamicModelMultipleChoiceField` in the order of the field's selected values,
+    rather than in queryset order. Choices which are not among the selected values follow in queryset order.
+    """
+    def __iter__(self):
+        positions = {}
+        for i, value in enumerate(self.field.selected_values):
+            positions.setdefault(str(value), i)
+        yield from sorted(super().__iter__(), key=lambda choice: positions.get(str(choice[0]), len(positions)))
+
+
 class DynamicModelMultipleChoiceField(DynamicModelChoiceMixin, forms.ModelMultipleChoiceField):
     """
     A multiple-choice version of `DynamicModelChoiceField`.
+
+    Attributes:
+        ordered: Treat the order of the selected objects as significant. The field cleans to a list of objects in
+            the order submitted (rather than to a QuerySet), renders its selected options in the order of its
+            current value, and counts a reordering as a change. If `null_option` is also set, a null selection
+            is listed first.
     """
     filter = django_filters.ModelMultipleChoiceFilter
     widget = widgets.APISelectMultiple
+
+    def __init__(self, queryset, *, ordered=False, **kwargs):
+        self.ordered = ordered
+        self.selected_values = []
+        if ordered:
+            self.iterator = OrderedModelChoiceIterator
+        super().__init__(queryset, **kwargs)
 
     def clean(self, value):
         value = value or []
@@ -231,6 +260,24 @@ class DynamicModelMultipleChoiceField(DynamicModelChoiceMixin, forms.ModelMultip
         # string 'null'.  This will check for that condition and gracefully handle the conversion to a NoneType.
         if self.null_option is not None and settings.FILTERS_NULL_CHOICE_VALUE in value:
             value = [v for v in value if v != settings.FILTERS_NULL_CHOICE_VALUE]
-            return [None, *super().clean(value)]
+            return [None, *self._clean_objects(value)]
 
-        return super().clean(value)
+        return self._clean_objects(value)
+
+    def _clean_objects(self, value):
+        objects = super().clean(value)
+        if not self.ordered:
+            return objects
+
+        # Return the validated objects in the order submitted, omitting any repeats. Django's validation has
+        # already evaluated the QuerySet, so this incurs no further query.
+        key = self.to_field_name or 'pk'
+        objects_by_value = {str(getattr(obj, key)): obj for obj in objects}
+        submitted_values = dict.fromkeys(str(v) for v in self.prepare_value(value))
+        return [objects_by_value[v] for v in submitted_values]
+
+    def has_changed(self, initial, data):
+        if self.ordered and not self.disabled:
+            initial_values = [str(v) for v in self.prepare_value(initial or [])]
+            return initial_values != [str(v) for v in data or []]
+        return super().has_changed(initial, data)

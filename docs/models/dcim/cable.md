@@ -36,6 +36,8 @@ The assignment of a cable profile is optional. If no profile is assigned, legacy
 
 When creating cables in bulk, each side accepts a comma-separated list of termination names, along with either a single parent device (or power panel) shared by all of them or one parent per name. Terminations are assigned to connectors in the order given, so the order of these lists determines how the cable is wired.
 
+When creating or editing a cable in the UI, terminations are likewise assigned to connectors in the order in which they are listed in each side's selection field. Selected terminations can be reordered by dragging them within the field.
+
 ### Type
 
 The cable's physical medium or classification.

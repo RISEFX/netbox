@@ -43,6 +43,7 @@ def get_cable_form(a_type, b_type):
                         queryset=term_cls.objects.select_related('device'),
                         label=term_cls._meta.verbose_name.title(),
                         widget=APISelectMultiple(attrs={'data-preserve-selection': True}),
+                        ordered=True,
                         context={
                             'disabled': '_occupied',
                             'parent': 'device',
@@ -69,6 +70,7 @@ def get_cable_form(a_type, b_type):
                         queryset=term_cls.objects.all(),
                         label=_('Power Feed'),
                         widget=APISelectMultiple(attrs={'data-preserve-selection': True}),
+                        ordered=True,
                         context={
                             'disabled': '_occupied',
                             'parent': 'powerpanel',
@@ -93,6 +95,7 @@ def get_cable_form(a_type, b_type):
                         queryset=term_cls.objects.all(),
                         label=_('Side'),
                         widget=APISelectMultiple(attrs={'data-preserve-selection': True}),
+                        ordered=True,
                         context={
                             'disabled': '_occupied',
                             'parent': 'circuit',

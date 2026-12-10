@@ -1,10 +1,13 @@
 import copy
 import json
+import re
 import warnings
 from types import SimpleNamespace
 
 from django import forms
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
+from django.db.models import QuerySet
 from django.templatetags.static import static
 from django.test import TestCase, override_settings, tag
 from django.utils import translation
@@ -1007,6 +1010,121 @@ class DynamicModelChoiceFieldTestCase(TestCase):
 
         self.assertNotIn('data-parent', str(unset_parent['rack']))
         self.assertNotIn('data-parent', str(unknown_parent['rack']))
+
+
+class OrderedDynamicModelMultipleChoiceFieldTestCase(TestCase):
+    """Validate that an ordered dynamic multiple-choice field keeps the order of its selection."""
+
+    @classmethod
+    def setUpTestData(cls):
+        # Created out of name order, so that the order used below differs from both name and PK order
+        Site.objects.bulk_create([
+            Site(name=f'Site {letter}', slug=f'site-{letter.lower()}') for letter in ('C', 'A', 'B', 'D')
+        ])
+        cls.sites = {site.name[-1]: site for site in Site.objects.all()}
+        cls.order = [cls.sites[letter] for letter in ('B', 'D', 'C', 'A')]
+
+    def _make_form(self, data=None, initial=None, **field_kwargs):
+        field_kwargs.setdefault('required', False)
+
+        class TestForm(forms.Form):
+            sites = DynamicModelMultipleChoiceField(queryset=Site.objects.all(), ordered=True, **field_kwargs)
+            count = forms.IntegerField(required=False)
+
+        return TestForm(data=data, initial=initial)
+
+    @staticmethod
+    def _make_field(**kwargs):
+        return DynamicModelMultipleChoiceField(queryset=Site.objects.all(), ordered=True, **kwargs)
+
+    @staticmethod
+    def _rendered_values(form):
+        return re.findall(r'<option value="([^"]*)"', str(form['sites']))
+
+    def test_clean_returns_submitted_order(self):
+        """Cleaning returns a list of the selected objects in the order submitted."""
+        form = self._make_form(data={'sites': [site.pk for site in self.order]})
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertIsInstance(form.cleaned_data['sites'], list)
+        self.assertEqual(form.cleaned_data['sites'], self.order)
+
+    def test_clean_collapses_repeated_values(self):
+        """A repeated value is kept at its first position only."""
+        site_a, site_b = self.sites['A'], self.sites['B']
+        form = self._make_form(data={'sites': [site_b.pk, site_a.pk, site_b.pk]})
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data['sites'], [site_b, site_a])
+
+    def test_clean_empty_selection(self):
+        """An empty selection cleans to an empty list."""
+        self.assertEqual(self._make_field(required=False).clean([]), [])
+
+    def test_clean_respects_to_field_name(self):
+        """Values are matched on to_field_name, and the order submitted is kept."""
+        field = self._make_field(to_field_name='slug')
+
+        self.assertEqual(field.clean([site.slug for site in self.order]), self.order)
+
+    def test_clean_disabled_field_keeps_initial_order(self):
+        """A disabled field cleans to its initial objects in the order given."""
+        form = self._make_form(data={}, initial={'sites': self.order}, disabled=True)
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data['sites'], self.order)
+
+    def test_clean_with_null_option(self):
+        """A null selection is listed first, followed by the selected objects in the order submitted."""
+        field = self._make_field(null_option='None')
+        value = [self.order[0].pk, settings.FILTERS_NULL_CHOICE_VALUE, *[site.pk for site in self.order[1:]]]
+
+        self.assertEqual(field.clean(value), [None, *self.order])
+
+    def test_render_follows_initial_value(self):
+        """An unbound form renders its selected options in the order of its initial value."""
+        form = self._make_form(initial={'sites': self.order})
+
+        self.assertEqual(self._rendered_values(form), [str(site.pk) for site in self.order])
+
+    def test_render_follows_bound_data_after_failed_validation(self):
+        """A bound form which fails validation re-renders its selected options in the order submitted."""
+        form = self._make_form(data={'sites': [site.pk for site in self.order], 'count': 'invalid'})
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('count', form.errors)
+        self.assertEqual(self._rendered_values(form), [str(site.pk) for site in self.order])
+
+    def test_render_with_null_option(self):
+        """The null option is rendered first, followed by the selected options in the order submitted."""
+        form = self._make_form(
+            data={'sites': [site.pk for site in self.order] + [settings.FILTERS_NULL_CHOICE_VALUE]},
+            null_option='None',
+        )
+
+        self.assertEqual(
+            self._rendered_values(form),
+            [settings.FILTERS_NULL_CHOICE_VALUE, *[str(site.pk) for site in self.order]]
+        )
+
+    def test_reordering_is_a_change(self):
+        """A selection of the same objects in a different order counts as a change."""
+        initial = {'sites': self.order}
+
+        unchanged = self._make_form(data={'sites': [site.pk for site in self.order]}, initial=initial)
+        reordered = self._make_form(data={'sites': [site.pk for site in reversed(self.order)]}, initial=initial)
+
+        self.assertEqual(unchanged.changed_data, [])
+        self.assertEqual(reordered.changed_data, ['sites'])
+
+    def test_unordered_field_is_unchanged(self):
+        """Without ordered=True, cleaning returns a QuerySet in default order and a reordering is not a change."""
+        field = DynamicModelMultipleChoiceField(queryset=Site.objects.all())
+        cleaned = field.clean([site.pk for site in self.order])
+
+        self.assertIsInstance(cleaned, QuerySet)
+        self.assertEqual(list(cleaned), sorted(self.order, key=lambda site: site.name))
+        self.assertFalse(field.has_changed(self.order, [str(site.pk) for site in reversed(self.order)]))
 
 
 class GenericObjectChoiceFieldTestCase(TestCase):

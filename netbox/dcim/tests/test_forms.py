@@ -1,3 +1,4 @@
+import re
 from unittest.mock import patch
 
 import yaml
@@ -1755,6 +1756,14 @@ class CableTestCase(TestCase):
                 self.assertIn('data-preserve-selection', fields['b_terminations'].widget.attrs)
                 self.assertNotIn('data-preserve-selection', fields[f'termination_b_{parent}'].widget.attrs)
 
+    def test_termination_fields_are_ordered(self):
+        """Both termination fields are ordered for every termination type."""
+        for termination_type in (Interface, PowerFeed, CircuitTermination):
+            fields = get_cable_form(termination_type, termination_type)().fields
+            with self.subTest(termination_type=termination_type.__name__):
+                self.assertTrue(fields['a_terminations'].ordered)
+                self.assertTrue(fields['b_terminations'].ordered)
+
     def test_edit_form_saves_terminations_outside_the_device_filter(self):
         """Saving keeps every selected termination and its row, even when its device is not in the Device filter."""
         cable = self._make_edit_form().instance
@@ -1780,6 +1789,71 @@ class CableTestCase(TestCase):
 
         self.assertCountEqual(Cable.objects.get(pk=cable.pk).b_terminations, b_terminations)
         self.assertTrue(existing_rows.issubset(rows.values_list('pk', flat=True)))
+
+
+class CableFormTerminationOrderTestCase(TestCase):
+    """Validate that the cable form assigns terminations to connectors in the order they are listed."""
+
+    @classmethod
+    def setUpTestData(cls):
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        cls.parent = Interface.objects.create(
+            device=create_test_device('Switch', site=site), name='et-0/0/1', type=InterfaceTypeChoices.TYPE_100GE_QSFP28
+        )
+        # Created out of name order, so that the orders used below differ from both name and PK order
+        cls.hosts = {
+            name: Interface.objects.create(
+                device=create_test_device(name, site=site), name='eth0', type=InterfaceTypeChoices.TYPE_25GE_SFP28
+            )
+            for name in ('PMX-C', 'DC01', 'PMX-A', 'PMX-B')
+        }
+
+    def _interfaces(self, names):
+        return [self.hosts[name] for name in names]
+
+    def _create_cable(self, names):
+        cable = Cable(
+            a_terminations=[self.parent],
+            b_terminations=self._interfaces(names),
+            profile=CableProfileChoices.BREAKOUT_1C4P_4C1P,
+        )
+        cable.save()
+        return Cable.objects.get(pk=cable.pk)
+
+    def _save(self, names):
+        form = get_cable_form(Interface, Interface)(data={
+            'a_terminations_type': 'dcim.interface',
+            'b_terminations_type': 'dcim.interface',
+            'a_terminations': [self.parent.pk],
+            'b_terminations': [interface.pk for interface in self._interfaces(names)],
+            'status': LinkStatusChoices.STATUS_CONNECTED,
+            'profile': CableProfileChoices.BREAKOUT_1C4P_4C1P,
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        return form.save()
+
+    def _connectors(self, cable):
+        """Return the device names of the cable's B end terminations, ordered by connector."""
+        terminations = CableTermination.objects.filter(cable=cable, cable_end=CableEndChoices.SIDE_B)
+        return [ct.termination.device.name for ct in terminations.order_by('connector')]
+
+    @staticmethod
+    def _rendered(form):
+        return [int(pk) for pk in re.findall(r'<option value="(\d+)"', str(form['b_terminations']))]
+
+    def test_create_assigns_connectors_in_listed_order(self):
+        """Creating a cable assigns its terminations to connectors in the order listed."""
+        names = ['PMX-B', 'PMX-C', 'PMX-A']
+        cable = self._save(names)
+
+        self.assertEqual(self._connectors(cable), names)
+
+    def test_edit_form_lists_terminations_in_connector_order(self):
+        """The edit form of an existing cable lists its terminations in connector order."""
+        names = ['PMX-B', 'PMX-C', 'PMX-A', 'DC01']
+        form = get_cable_form(Interface, Interface)(instance=self._create_cable(names))
+
+        self.assertEqual(self._rendered(form), [interface.pk for interface in self._interfaces(names)])
 
 
 class SiteFormTestCase(TestCase):

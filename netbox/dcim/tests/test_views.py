@@ -6006,6 +6006,41 @@ class CableTestCase(
             [(1, interfaces[1]), (2, interfaces[0])]
         )
 
+    def test_edit_appends_termination_to_next_connector(self):
+        """Appending a termination in the cable form assigns it the next connector and leaves the others on theirs."""
+        self.add_permissions('dcim.change_cable', 'dcim.view_interface')
+        interface_a = Interface.objects.get(device__name='Device 3', name='Interface 1')
+        interfaces = {
+            interface.name: interface for interface in Interface.objects.filter(device__name='Device 4')
+        }
+        # Listed out of name (and PK) order
+        b_terminations = [interfaces['Interface 3'], interfaces['Interface 1']]
+        cable = Cable(
+            a_terminations=[interface_a],
+            b_terminations=b_terminations,
+            profile=CableProfileChoices.BREAKOUT_1C4P_4C1P,
+        )
+        cable.save()
+
+        # Append a termination
+        b_terminations.append(interfaces['Interface 2'])
+        response = self.client.post(self._get_url('edit', cable), {
+            'a_terminations_type': 'dcim.interface',
+            'b_terminations_type': 'dcim.interface',
+            'a_terminations': [interface_a.pk],
+            'b_terminations': [interface.pk for interface in b_terminations],
+            'status': LinkStatusChoices.STATUS_CONNECTED,
+            'profile': CableProfileChoices.BREAKOUT_1C4P_4C1P,
+        })
+        self.assertHttpStatus(response, 302)
+        self.assertEqual(
+            [
+                (ct.connector, ct.termination)
+                for ct in Cable.objects.get(pk=cable.pk).terminations.filter(cable_end=CableEndChoices.SIDE_B)
+            ],
+            [(1, b_terminations[0]), (2, b_terminations[1]), (3, b_terminations[2])]
+        )
+
 
 #
 # Connections
